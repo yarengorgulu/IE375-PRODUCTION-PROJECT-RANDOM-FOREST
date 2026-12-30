@@ -1,0 +1,1038 @@
+# ==============================================================
+# YATAS DEMAND FORECASTING PROJECT
+# RANDOM FOREST - 26 TIME SERIES
+# 13 PRODUCTS x 2 SALES CHANNELS
+# ==============================================================
+
+# Required libraries:
+# pip install numpy==2.3.5 scikit-learn==1.8.0 openpyxl==3.1.5 scipy==1.17.0
+
+import os
+
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+os.environ["OMP_NUM_THREADS"] = "1"
+os.environ["MKL_NUM_THREADS"] = "1"
+
+import datetime
+import json
+import math
+import time
+
+from pathlib import Path
+from concurrent.futures import ProcessPoolExecutor
+
+import numpy as np
+import openpyxl
+import sklearn
+
+from sklearn.ensemble import RandomForestRegressor
+
+
+# ==============================================================
+# 1. FILE PATHS AND GENERAL SETTINGS
+# ==============================================================
+
+SRC = Path("Yatas_26_Seri_RF_Sadece_Test.xlsx")
+
+JSON_OUT = Path("RF_results.json")
+EXCEL_OUT = Path("RF_Python_Sonuclari.xlsx")
+
+WARMUP = 14
+
+# False is recommended for Colab and Jupyter.
+# True enables the original parallel processing option in VS Code.
+PARALLEL = False
+
+
+# ==============================================================
+# 2. RANDOM FOREST HYPERPARAMETERS
+# ==============================================================
+
+PARAMS = dict(
+    n_estimators=180,
+    max_depth=10,
+    min_samples_leaf=4,
+    max_features=0.8,
+    random_state=42,
+    n_jobs=1,
+)
+
+
+# ==============================================================
+# 3. FEATURE NAMES
+# ==============================================================
+
+FEATURE_NAMES = [
+    "lag_1",
+    "lag_2",
+    "lag_3",
+    "lag_7",
+    "lag_14",
+    "rolling_mean_7",
+    "rolling_mean_14",
+    "day_of_week",
+    "day_of_month",
+    "week_number",
+    "month",
+    "year",
+    "day_number",
+]
+
+
+# ==============================================================
+# 4. WEEK NUMBER CALCULATION
+# ==============================================================
+
+def weeknum(day):
+
+    return (
+        day.timetuple().tm_yday - 1
+        + datetime.date(day.year, 1, 1).weekday()
+    ) // 7 + 1
+
+
+# ==============================================================
+# 5. FEATURE ENGINEERING
+# ==============================================================
+
+def feature(history, t, day):
+
+    return (
+
+        # Lag features
+        [history[t - lag] for lag in (1, 2, 3, 7, 14)]
+
+        + [
+
+            # Rolling mean of previous 7 days
+            sum(history[t - 7:t]) / 7,
+
+            # Rolling mean of previous 14 days
+            sum(history[t - 14:t]) / 14,
+
+            # Day of week: Monday = 1, Sunday = 7
+            day.weekday() + 1,
+
+            # Day of month
+            day.day,
+
+            # Week number
+            weeknum(day),
+
+            # Month
+            day.month,
+
+            # Year
+            day.year,
+
+            # Sequential day number
+            t + 1,
+
+        ]
+
+    )
+
+
+# ==============================================================
+# 6. ERROR METRICS: MSE, MAPE AND MAD
+# ==============================================================
+
+def metric(y, f):
+
+    a = np.array(y)
+    p = np.array(f)
+
+    e = a - p
+
+    return [
+
+        # Mean Squared Error
+        float(np.mean(e ** 2)),
+
+        # Mean Absolute Percentage Error
+        # Undefined if any actual demand is zero
+        None if np.any(a == 0)
+        else float(np.mean(abs(e / a))),
+
+        # Mean Absolute Deviation
+        float(np.mean(abs(e))),
+
+    ]
+
+
+# ==============================================================
+# 7. DATA LOADING AND CHRONOLOGICAL TRAIN-TEST SPLIT
+# ==============================================================
+
+def load():
+
+    print(
+        "Reading exact source dates/values/split",
+        flush=True
+    )
+
+    w = openpyxl.load_workbook(
+        SRC,
+        data_only=True,
+        read_only=True
+    )
+
+    summary = list(
+        w["01_Secim_26"].iter_rows(
+            min_row=6,
+            max_row=31,
+            values_only=True
+        )
+    )
+
+    it = w["03_Hesaplamalar"].iter_rows(
+        min_row=6,
+        max_col=7,
+        values_only=True
+    )
+
+    data = []
+
+    ix = 6
+
+    # Read all 26 product-channel combinations
+    for summ in summary:
+
+        name, total, tr, te = summ[:4]
+
+        rows = []
+
+        # Read the daily observations of the current series
+        for j in range(total):
+
+            (
+                series,
+                category,
+                dt,
+                day,
+                actual,
+                split,
+                weekday
+            ) = next(it)
+
+            # Validate product-channel series
+            assert series == name
+
+            # Validate chronological day number
+            assert day == j + 1
+
+            # Validate original train-test separation
+            assert split == (
+                "Train" if j < tr else "Test"
+            )
+
+            # Validate calendar information
+            assert weekday == dt.weekday() + 1
+
+            # Validate actual demand
+            assert isinstance(actual, (int, float))
+            assert actual >= 0
+
+            rows.append([
+                dt.date().isoformat(),
+                actual
+            ])
+
+        # Sort daily data chronologically
+        rows.sort(
+            key=lambda row: row[0]
+        )
+
+        # Verify the original 80% train / 20% test split
+        assert total == len(rows)
+
+        assert tr == int(total * 0.8)
+
+        assert tr + te == total
+
+        # Validate first observation date
+        assert (
+            rows[0][0]
+            == summ[4].date().isoformat()
+        )
+
+        # Validate final train date
+        assert (
+            rows[tr - 1][0]
+            == summ[5].date().isoformat()
+        )
+
+        # Validate first test date
+        assert (
+            rows[tr][0]
+            == summ[6].date().isoformat()
+        )
+
+        # Validate last observation date
+        assert (
+            rows[-1][0]
+            == summ[7].date().isoformat()
+        )
+
+        # Confirm that observations are consecutive daily records
+        assert all(
+
+            (
+                datetime.date.fromisoformat(b[0])
+                - datetime.date.fromisoformat(a[0])
+            ).days == 1
+
+            for a, b in zip(rows, rows[1:])
+
+        )
+
+        # Store the current product-channel series
+        data.append(
+
+            dict(
+
+                series=name,
+
+                rows=rows,
+
+                train=tr,
+
+                source_start=ix,
+
+                prior_method=summ[10],
+
+                prior_train=list(summ[17:20]),
+
+                prior_test=list(summ[20:23]),
+
+            )
+
+        )
+
+        ix += total
+
+    # Check that no unexpected rows remain
+    try:
+
+        next(it)
+
+        raise AssertionError(
+            "Extra rows"
+        )
+
+    except StopIteration:
+
+        pass
+
+    # Final dataset validation
+    assert len(data) == 26
+
+    assert sum(
+        len(x["rows"]) for x in data
+    ) == 26800
+
+    w.close()
+
+    return data
+
+
+# ==============================================================
+# 8. RANDOM FOREST TRAINING AND FORECASTING
+# ==============================================================
+
+def process(item):
+
+    # Convert date strings to datetime.date objects
+    dates = [
+
+        datetime.date.fromisoformat(r[0])
+
+        for r in item["rows"]
+
+    ]
+
+    # Actual daily sales
+    y = [
+
+        r[1]
+
+        for r in item["rows"]
+
+    ]
+
+    # Number of training observations
+    t = item["train"]
+
+    # Total number of observations
+    n = len(y)
+
+
+    # ----------------------------------------------------------
+    # 8.1. CREATE TRAINING FEATURES
+    # ----------------------------------------------------------
+
+    # The first 14 observations provide the initial lag history.
+    # Training begins on the 15th observation.
+
+    X = np.array([
+
+        feature(y, i, dates[i])
+
+        for i in range(WARMUP, t)
+
+    ])
+
+
+    # ----------------------------------------------------------
+    # 8.2. TRAIN RANDOM FOREST MODEL
+    # ----------------------------------------------------------
+
+    model = RandomForestRegressor(
+        **PARAMS
+    )
+
+    # Only the first 80% of observations are used for fitting.
+    model.fit(
+        X,
+        y[WARMUP:t]
+    )
+
+
+    # ----------------------------------------------------------
+    # 8.3. TRAIN PERIOD PREDICTIONS
+    # ----------------------------------------------------------
+
+    f = [None] * WARMUP + [
+
+        float(p)
+
+        for p in model.predict(X)
+
+    ]
+
+
+    # ----------------------------------------------------------
+    # 8.4. TEST PERIOD FORECASTING
+    # ----------------------------------------------------------
+
+    # Initialize history using ONLY actual training observations.
+    # Actual test observations are never added to model history.
+
+    hist = y[:t]
+
+    for i in range(t, n):
+
+        # Create the features for the current test date.
+        # After the train period, lag and rolling mean features
+        # depend on previously generated RF predictions.
+
+        pred = float(
+
+            model.predict(
+
+                np.array([
+
+                    feature(hist, i, dates[i])
+
+                ])
+
+            )[0]
+
+        )
+
+        # Store the RF forecast.
+        f.append(pred)
+
+        # Add the prediction, NOT the actual test demand.
+        hist.append(pred)
+
+
+    # ----------------------------------------------------------
+    # 8.5. VALIDATE FORECASTS
+    # ----------------------------------------------------------
+
+    assert len(f) == n
+
+    assert all(
+
+        np.isfinite(v) and v >= 0
+
+        for v in f[WARMUP:]
+
+    )
+
+
+    # ----------------------------------------------------------
+    # 8.6. ERROR METRIC CALCULATIONS
+    # ----------------------------------------------------------
+
+    # Training error metrics
+    trainm = metric(
+
+        y[WARMUP:t],
+
+        f[WARMUP:t]
+
+    )
+
+    # Test error metrics
+    testm = metric(
+
+        y[t:],
+
+        f[t:]
+
+    )
+
+    # Save forecasts and all calculated metrics
+    item["rf"] = f
+
+    item["rf_metrics"] = trainm + testm
+
+
+    # ----------------------------------------------------------
+    # 8.7. COMPARE TEST MSE VALUES
+    # ----------------------------------------------------------
+
+    prior_mse = item["prior_test"][0]
+
+    winner = (
+
+        "Random Forest"
+
+        if testm[0] < prior_mse
+
+        else item["prior_method"]
+
+        if testm[0] > prior_mse
+
+        else "Eşit"
+
+    )
+
+    print(
+
+        item["series"],
+
+        "prior", prior_mse,
+
+        "RF", testm[0],
+
+        "winner", winner,
+
+        flush=True
+
+    )
+
+    return item
+
+
+# ==============================================================
+# 9. NUMERICAL VERIFICATION FUNCTION
+# ==============================================================
+
+def equal_numbers(a, b):
+
+    if a is None or b in (
+        None,
+        "Tanımsız"
+    ):
+
+        return (
+
+            a is None
+
+            and b in (
+                None,
+                "Tanımsız"
+            )
+
+        )
+
+    return math.isclose(
+
+        float(a),
+
+        float(b),
+
+        rel_tol=1e-12,
+
+        abs_tol=1e-12
+
+    )
+
+
+# ==============================================================
+# 10. VERIFY GENERATED RESULTS AGAINST THE FINAL EXCEL FILE
+# ==============================================================
+
+def verify_against_excel(result):
+
+    w = openpyxl.load_workbook(
+
+        SRC,
+
+        data_only=True,
+
+        read_only=True
+
+    )
+
+    if "05_RF_Hesaplamalar" not in w.sheetnames:
+
+        w.close()
+
+        print(
+            "RF reference sheet not present; verification skipped."
+        )
+
+        return
+
+    ref = w["05_RF_Hesaplamalar"].iter_rows(
+
+        min_row=6,
+
+        max_col=5,
+
+        values_only=True
+
+    )
+
+    checked = 0
+
+    # Compare every generated prediction with the existing Excel.
+    for item in result:
+
+        for i, (date, actual) in enumerate(
+            item["rows"]
+        ):
+
+            (
+                series,
+                dt,
+                split,
+                old_actual,
+                old_rf
+            ) = next(ref)
+
+            assert series == item["series"]
+
+            assert dt.date().isoformat() == date
+
+            assert old_actual == actual
+
+            assert split == (
+
+                "Train"
+
+                if i < item["train"]
+
+                else "Test"
+
+            )
+
+            assert equal_numbers(
+
+                item["rf"][i],
+
+                old_rf
+
+            ), (
+
+                item["series"],
+
+                date,
+
+                item["rf"][i],
+
+                old_rf
+
+            )
+
+            checked += 1
+
+    assert checked == 26800
+
+
+    # ----------------------------------------------------------
+    # VERIFY TEST MSE, MAPE AND MAD
+    # ----------------------------------------------------------
+
+    if "04_RF_Karsilastirma" in w.sheetnames:
+
+        comparison = list(
+
+            w["04_RF_Karsilastirma"].iter_rows(
+
+                min_row=10,
+
+                max_row=35,
+
+                values_only=True
+
+            )
+
+        )
+
+        for item, row in zip(result, comparison):
+
+            assert item["series"] == row[0]
+
+            # Final Test-only workbook:
+            # RF MSE, MAPE and MAD are in columns F, G and H.
+
+            reference_metrics = (
+
+                row[5:8]
+
+                if len(row) == 9
+
+                else [
+                    row[9],
+                    row[11],
+                    row[13]
+                ]
+
+            )
+
+            for generated, reference in zip(
+
+                item["rf_metrics"][3:6],
+
+                reference_metrics
+
+            ):
+
+                assert equal_numbers(
+
+                    generated,
+
+                    reference
+
+                ), (
+
+                    item["series"],
+
+                    generated,
+
+                    reference
+
+                )
+
+    w.close()
+
+    print(
+
+        f"Verified {checked} daily predictions and Test metrics."
+
+    )
+
+
+# ==============================================================
+# 11. EXPORT GENERATED RESULTS TO JSON AND EXCEL
+# ==============================================================
+
+def write_outputs(result):
+
+    # ----------------------------------------------------------
+    # 11.1. JSON OUTPUT
+    # ----------------------------------------------------------
+
+    with open(
+
+        JSON_OUT,
+
+        "w",
+
+        encoding="utf-8"
+
+    ) as file:
+
+        json.dump(
+
+            result,
+
+            file,
+
+            ensure_ascii=False,
+
+            allow_nan=False
+
+        )
+
+
+    # ----------------------------------------------------------
+    # 11.2. EXCEL OUTPUT
+    # ----------------------------------------------------------
+
+    book = openpyxl.Workbook(
+
+        write_only=True
+
+    )
+
+    daily = book.create_sheet(
+
+        "RF_Tahminleri"
+
+    )
+
+    summary = book.create_sheet(
+
+        "RF_Test_Metrikleri"
+
+    )
+
+
+    # Daily predictions table
+    daily.append([
+
+        "Seri",
+
+        "Tarih",
+
+        "Dönem",
+
+        "Gerçekleşen",
+
+        "RF Tahmin",
+
+    ])
+
+
+    # Test-only comparison table
+    summary.append([
+
+        "Seri",
+
+        "Önceki en iyi yöntem",
+
+        "Önceki Test MSE",
+
+        "Önceki Test MAPE",
+
+        "Önceki Test MAD",
+
+        "RF Test MSE",
+
+        "RF Test MAPE",
+
+        "RF Test MAD",
+
+        "Kazanan (Test MSE)",
+
+    ])
+
+    rf_wins = 0
+
+    prior_wins = 0
+
+    ties = 0
+
+
+    # ----------------------------------------------------------
+    # WRITE ALL 26 PRODUCT-CHANNEL SERIES
+    # ----------------------------------------------------------
+
+    for item in result:
+
+        # Write daily observations and RF predictions.
+        for i, (date, actual) in enumerate(
+            item["rows"]
+        ):
+
+            daily.append([
+
+                item["series"],
+
+                datetime.date.fromisoformat(date),
+
+                "Train" if i < item["train"] else "Test",
+
+                actual,
+
+                item["rf"][i],
+
+            ])
+
+        # Previous method's test metrics
+        prior = item["prior_test"]
+
+        # RF test metrics
+        rf = item["rf_metrics"][3:6]
+
+
+        # Winner selection based on Test MSE
+        if rf[0] < prior[0]:
+
+            winner = "Random Forest"
+
+            rf_wins += 1
+
+        elif rf[0] > prior[0]:
+
+            winner = item["prior_method"]
+
+            prior_wins += 1
+
+        else:
+
+            winner = "Eşit"
+
+            ties += 1
+
+
+        # Write the comparison results
+        summary.append([
+
+            item["series"],
+
+            item["prior_method"],
+
+            *prior,
+
+            rf[0],
+
+            "Tanımsız" if rf[1] is None else rf[1],
+
+            rf[2],
+
+            winner,
+
+        ])
+
+
+    # Save the generated Excel file
+    book.save(EXCEL_OUT)
+
+
+    # ----------------------------------------------------------
+    # PRINT TOTAL COMPARISON RESULTS
+    # ----------------------------------------------------------
+
+    print("RF wins:", rf_wins)
+
+    print("Previous method wins:", prior_wins)
+
+    print("Tie:", ties)
+
+    print("JSON:", JSON_OUT)
+
+    print("Excel:", EXCEL_OUT)
+
+
+# ==============================================================
+# 12. MAIN PROGRAM
+# ==============================================================
+
+def main():
+
+    start = time.time()
+
+    print(
+
+        "scikit-learn:",
+
+        sklearn.__version__
+
+    )
+
+    print(
+
+        "NumPy:",
+
+        np.__version__
+
+    )
+
+    print(
+
+        "Features:",
+
+        FEATURE_NAMES
+
+    )
+
+    print(
+
+        "RF parameters:",
+
+        PARAMS
+
+    )
+
+
+    # Load and validate the original 26 time series
+    data = load()
+
+
+    # ----------------------------------------------------------
+    # TRAIN A SEPARATE RF MODEL FOR EACH SERIES
+    # ----------------------------------------------------------
+
+    if PARALLEL:
+
+        # Original parallel processing option
+        with ProcessPoolExecutor(
+
+            max_workers=min(
+
+                4,
+
+                os.cpu_count() or 1
+
+            )
+
+        ) as pool:
+
+            result = list(
+
+                pool.map(
+
+                    process,
+
+                    data
+
+                )
+
+            )
+
+    else:
+
+        # Notebook-compatible sequential processing
+        result = [
+
+            process(item)
+
+            for item in data
+
+        ]
+
+
+    # Verify all forecasts and Test error metrics
+    verify_against_excel(result)
+
+
+    # Export results
+    write_outputs(result)
+
+
+    # Total execution time
+    print(
+
+        "Finished:",
+
+        time.time() - start,
+
+        "seconds"
+
+    )
+
+
+# ==============================================================
+# 13. RUN THE PROGRAM
+# ==============================================================
+
+if __name__ == "__main__":
+
+    main()
